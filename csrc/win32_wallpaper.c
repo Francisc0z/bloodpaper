@@ -23,6 +23,7 @@
 #include "bp_bridge.h"
 
 #include <windows.h>
+#include <initguid.h>
 #include <dwmapi.h>
 #include <psapi.h>
 #include <d3d11.h>

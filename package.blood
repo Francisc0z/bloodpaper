@@ -14,7 +14,7 @@ Package {
             c_sources: ["csrc/win32_wallpaper.c"]
             include_dirs: ["csrc"]
             c_flags: ["-std=c11", "-O2", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-DCOBJMACROS"]
-            libs: ["user32", "kernel32", "ole32", "d3d11", "dxgi", "mfplat", "mfuuid", "dwmapi", "psapi"]
+            libs: ["user32", "kernel32", "ole32", "oleaut32", "uuid", "dxguid", "d3d11", "dxgi", "mfplat", "mfuuid", "dwmapi", "psapi"]
         }
         linux: Link {
             c_sources: ["csrc/stub_linux.c"]
