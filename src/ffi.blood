@@ -1,0 +1,241 @@
+namespace bloodpaper
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BpMonitorInfo {
+    pub index: u32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub refresh_hz: u32 = 60,
+    pub is_primary: u8 = 0,
+    pub pad0: u8 = 0,
+    pub pad1: u8 = 0,
+    pub pad2: u8 = 0,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BpPowerState {
+    pub on_battery: u8 = 0,
+    pub battery_pct: u8 = 100,
+    pub battery_saver: u8 = 0,
+    pub pad0: u8 = 0,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BpForegroundInfo {
+    pub monitor_index: i32 = -1,
+    pub pid: u32 = 0,
+    pub exe_name_len: u32 = 0,
+    pub is_fullscreen: u8 = 0,
+    pub is_maximized: u8 = 0,
+    pub is_desktop: u8 = 1,
+    pub pad0: u8 = 0,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BpMemoryStats {
+    pub working_set_bytes: u64 = 0,
+    pub private_bytes: u64 = 0,
+}
+
+pub extern service Win32Bridge {
+    fn init() -> i32 = "bp_init"
+    fn shutdown() = "bp_shutdown"
+    fn enum_monitors(@ptr mut out: [BpMonitorInfo], max_count: u32) -> u32 = "bp_enum_monitors"
+    fn create_surface(monitor_idx: u32, x: i32, y: i32, w: i32, h: i32) -> u64 = "bp_create_surface"
+    fn destroy_surface(handle: u64) = "bp_destroy_surface"
+    fn load_video(handle: u64, utf8_path: [u8], loop_video: u8, volume: f32) -> i32 = "bp_load_video"
+    fn set_paused(handle: u64, paused: u8) -> i32 = "bp_set_paused"
+    fn set_volume(handle: u64, volume: f32) -> i32 = "bp_set_volume"
+    fn set_rate(handle: u64, rate: f32) -> i32 = "bp_set_rate"
+    fn tick_surface(handle: u64) -> i32 = "bp_tick_surface"
+    fn query_power(mut out: BpPowerState) -> i32 = "bp_query_power"
+    fn query_foreground(mut out: BpForegroundInfo, mut exe_buf: [u8]) -> i32 = "bp_query_foreground"
+    fn trim_working_set() -> i32 = "bp_trim_working_set"
+    fn query_memory(mut out: BpMemoryStats) -> i32 = "bp_query_memory"
+    fn sleep_ms(ms: u32) = "bp_sleep_ms"
+}
+
+@derive(Copy, Eq, Show)
+pub struct MonitorInfo {
+    pub index: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_hz: u32,
+    pub is_primary: bool,
+}
+
+@derive(Eq, Show)
+pub struct ForegroundReading {
+    pub summary: ForegroundSummary,
+    pub exe_name: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemoryStats {
+    pub working_set_kb: u64,
+    pub private_kb: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackendError {
+    InitFailed { code: i32 },
+    SurfaceCreateFailed { monitor: u32 },
+    VideoLoadFailed { code: i32 },
+}
+
+/// High-level platform service so the daemon can be tested deterministically
+/// without touching Win32 or GPU drivers.
+pub service WallpaperBackend {
+    fn init() fails { BackendError }
+    fn shutdown()
+    fn list_monitors() -> Vec<MonitorInfo>
+    fn create_surface(m: MonitorInfo) -> u64 fails { BackendError }
+    fn destroy_surface(handle: u64)
+    fn load_video(handle: u64, path: str, loop_video: bool, volume: u8) fails { BackendError }
+    fn set_paused(handle: u64, paused: bool)
+    fn set_volume(handle: u64, volume: u8)
+    fn set_rate(handle: u64, rate: f64)
+    fn tick_surface(handle: u64) -> bool
+    fn query_power() -> PowerState
+    fn query_foreground() -> ForegroundReading
+    fn trim_working_set()
+    fn query_memory() -> MemoryStats
+    fn sleep_ms(ms: u32)
+}
+
+pub layer WallpaperBackend.Native: WallpaperBackend needs { Win32Bridge } {
+    fn init() fails { BackendError } {
+        let rc = Win32Bridge.init()
+        if rc != 0 {
+            fail BackendError.InitFailed { code: rc }
+        }
+    }
+
+    fn shutdown() {
+        Win32Bridge.shutdown()
+    }
+
+    fn list_monitors() -> Vec<MonitorInfo> {
+        let raw = Vec.filled<BpMonitorInfo>(16, BpMonitorInfo {})
+        let count = Win32Bridge.enum_monitors(mut raw, 16)
+        let out = Vec.with_capacity<MonitorInfo>(count.to_u64())
+        for i in 0..count.to_u64() {
+            let m = raw[i]
+            out.push(MonitorInfo {
+                index: m.index,
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+                refresh_hz: m.refresh_hz,
+                is_primary: m.is_primary != 0,
+            })
+        }
+        move out
+    }
+
+    fn create_surface(m: MonitorInfo) -> u64 fails { BackendError } {
+        let h = Win32Bridge.create_surface(m.index, m.x, m.y, m.width, m.height)
+        if h == 0 {
+            fail BackendError.SurfaceCreateFailed { monitor: m.index }
+        }
+        h
+    }
+
+    fn destroy_surface(handle: u64) {
+        Win32Bridge.destroy_surface(handle)
+    }
+
+    fn load_video(handle: u64, path: str, loop_video: bool, volume: u8) fails { BackendError } {
+        let bytes: [u8] = path
+        let lp: u8 = if loop_video { 1 } else { 0 }
+        let rc = Win32Bridge.load_video(handle, bytes, lp, volume_to_f32(volume))
+        if rc != 0 {
+            fail BackendError.VideoLoadFailed { code: rc }
+        }
+    }
+
+    fn set_paused(handle: u64, paused: bool) {
+        let p: u8 = if paused { 1 } else { 0 }
+        let _ = Win32Bridge.set_paused(handle, p)
+    }
+
+    fn set_volume(handle: u64, volume: u8) {
+        let _ = Win32Bridge.set_volume(handle, volume_to_f32(volume))
+    }
+
+    fn set_rate(handle: u64, rate: f64) {
+        let _ = Win32Bridge.set_rate(handle, rate.to_f32())
+    }
+
+    fn tick_surface(handle: u64) -> bool {
+        Win32Bridge.tick_surface(handle) > 0
+    }
+
+    fn query_power() -> PowerState {
+        let raw = BpPowerState {}
+        let rc = Win32Bridge.query_power(mut raw)
+        if rc != 0 {
+            return PowerState {}
+        }
+        PowerState {
+            on_battery: raw.on_battery != 0,
+            battery_pct: raw.battery_pct,
+            battery_saver: raw.battery_saver != 0,
+        }
+    }
+
+    fn query_foreground() -> ForegroundReading {
+        let raw = BpForegroundInfo {}
+        let buf = Vec.filled<u8>(128, 0u8)
+        let rc = Win32Bridge.query_foreground(mut raw, mut buf)
+        if rc != 0 {
+            return ForegroundReading { summary: ForegroundSummary {}, exe_name: "" }
+        }
+        let n = raw.exe_name_len.to_u64()
+        let bounded = if n > 128 { 128u64 } else { n }
+        let exe = if bounded > 0 {
+            let slice_v = buf.slice(0, bounded)
+            std.text.from_utf8(slice_v) ?? ""
+        } else {
+            ""
+        }
+        ForegroundReading {
+            summary: ForegroundSummary {
+                monitor_index: raw.monitor_index,
+                is_fullscreen: raw.is_fullscreen != 0,
+                is_maximized: raw.is_maximized != 0,
+                is_desktop: raw.is_desktop != 0,
+            },
+            exe_name: move exe,
+        }
+    }
+
+    fn trim_working_set() {
+        let _ = Win32Bridge.trim_working_set()
+    }
+
+    fn query_memory() -> MemoryStats {
+        let raw = BpMemoryStats {}
+        let rc = Win32Bridge.query_memory(mut raw)
+        if rc != 0 {
+            return MemoryStats { working_set_kb: 0, private_kb: 0 }
+        }
+        MemoryStats {
+            working_set_kb: raw.working_set_bytes / 1024,
+            private_kb: raw.private_bytes / 1024,
+        }
+    }
+
+    fn sleep_ms(ms: u32) {
+        Win32Bridge.sleep_ms(ms)
+    }
+}

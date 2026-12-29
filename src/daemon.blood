@@ -1,0 +1,310 @@
+namespace bloodpaper
+
+pub struct MonitorSlot {
+    pub info: MonitorInfo,
+    pub handle: u64,
+    pub video_path: str,
+    pub loop_video: bool,
+    pub base_fps: u16,
+    pub base_volume: u8,
+    pub playback_rate: f64,
+    pub target_fps: u16,
+    pub effective_paused: bool,
+    pub effective_muted: bool,
+    pub debouncer: PauseDebouncer,
+}
+
+pub struct DaemonState {
+    pub config_path: str,
+    pub config: AppConfig,
+    pub slots: Vec<MonitorSlot>,
+    pub manual_paused: bool,
+    pub last_power: PowerState,
+    pub all_paused_trimmed: bool,
+    pub should_stop: bool,
+}
+
+priv fn find_monitor_config(cfg: AppConfig, monitor_idx: u32) -> Option<MonitorConfig> {
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == monitor_idx {
+            let m = cfg.monitors[i]
+            return .Some(MonitorConfig {
+                monitor: m.monitor,
+                video_path: m.video_path.clone(),
+                loop_video: m.loop_video,
+                volume: m.volume,
+                fps_cap: m.fps_cap,
+                playback_rate: m.playback_rate,
+            })
+        }
+    }
+    .None
+}
+
+pub fn init_daemon_state(config_path: str, move cfg: AppConfig) -> DaemonState needs { WallpaperBackend } fails { BackendError } {
+    let monitors = WallpaperBackend.list_monitors()
+    let slots = Vec.with_capacity<MonitorSlot>(monitors.len())
+
+    for i in 0..monitors.len() {
+        let info = monitors[i]
+        let handle = WallpaperBackend.create_surface(info)?
+        let mc_opt = find_monitor_config(cfg, info.index)
+        let video_path = ""
+        let loop_video = true
+        let base_fps: u16 = 30
+        let base_volume: u8 = 0
+        let playback_rate: f64 = 1.0
+
+        if mc_opt is .Some(mc) {
+            video_path = mc.video_path
+            loop_video = mc.loop_video
+            base_fps = clamp_fps(mc.fps_cap)
+            base_volume = clamp_volume(mc.volume)
+            playback_rate = mc.playback_rate
+            if !video_path.is_empty() {
+                WallpaperBackend.load_video(handle, video_path, loop_video, base_volume)?
+                WallpaperBackend.set_rate(handle, playback_rate)
+            }
+        }
+
+        slots.push(MonitorSlot {
+            info,
+            handle,
+            video_path: move video_path,
+            loop_video,
+            base_fps,
+            base_volume,
+            playback_rate,
+            target_fps: base_fps,
+            effective_paused: false,
+            effective_muted: base_volume == 0,
+            debouncer: PauseDebouncer {},
+        })
+    }
+
+    DaemonState {
+        config_path: config_path.clone(),
+        config: move cfg,
+        slots: move slots,
+        manual_paused: false,
+        last_power: PowerState {},
+        all_paused_trimmed: false,
+        should_stop: false,
+    }
+}
+
+pub fn shutdown_daemon_state(mut state: DaemonState) needs { WallpaperBackend } {
+    for i in 0..state.slots.len() {
+        WallpaperBackend.destroy_surface(state.slots[i].handle)
+    }
+    state.slots.clear()
+}
+
+/// Evaluates foreground & battery status and updates every monitor's pause/mute state.
+/// Trims process working set immediately when all monitors enter paused state.
+pub fn poll_policies(mut state: DaemonState) needs { WallpaperBackend } {
+    let power = WallpaperBackend.query_power()
+    let fg = WallpaperBackend.query_foreground()
+    state.last_power = power
+
+    let matched = match_app_rule(fg.exe_name, state.config.app_rules)
+    let any_playing = false
+
+    for i in 0..state.slots.len() {
+        let decision = evaluate_monitor(
+            state.slots[i].info.index,
+            state.slots[i].base_fps,
+            state.slots[i].base_volume == 0,
+            state.manual_paused,
+            fg.summary,
+            matched,
+            power,
+            state.config.policy,
+        )
+
+        // Immediate pause on manual pause or fullscreen; debounce otherwise
+        let threshold: u8 = if state.manual_paused || (fg.summary.is_fullscreen && decision.paused) {
+            1
+        } else {
+            state.config.policy.debounce_ticks
+        }
+
+        let debounced = state.slots[i].debouncer
+        let next_paused = debounce_step(mut debounced, decision.paused, threshold)
+        state.slots[i].debouncer = debounced
+        state.slots[i].target_fps = decision.target_fps
+
+        if next_paused != state.slots[i].effective_paused {
+            state.slots[i].effective_paused = next_paused
+            WallpaperBackend.set_paused(state.slots[i].handle, next_paused)
+        }
+
+        if decision.muted != state.slots[i].effective_muted {
+            state.slots[i].effective_muted = decision.muted
+            let vol: u8 = if decision.muted { 0 } else { state.slots[i].base_volume }
+            WallpaperBackend.set_volume(state.slots[i].handle, vol)
+        }
+
+        if !state.slots[i].effective_paused && !state.slots[i].video_path.is_empty() {
+            any_playing = true
+        }
+    }
+
+    if !any_playing && !state.all_paused_trimmed && state.config.trim_ram_on_pause {
+        WallpaperBackend.trim_working_set()
+        state.all_paused_trimmed = true
+    } else if any_playing {
+        state.all_paused_trimmed = false
+    }
+}
+
+pub fn handle_command(mut state: DaemonState, cmd: IpcCommand) -> IpcResponse needs { WallpaperBackend, std.sys.Fs } {
+    match cmd {
+        .Set { monitor, video_path, fps_cap, volume, loop_video } => {
+            let found = false
+            for i in 0..state.slots.len() {
+                if state.slots[i].info.index == monitor {
+                    found = true
+                    let safe_fps = clamp_fps(fps_cap)
+                    let safe_vol = clamp_volume(volume)
+                    let res = try WallpaperBackend.load_video(state.slots[i].handle, video_path, loop_video, safe_vol)
+                    if res is .Err(e) {
+                        return IpcResponse.Err { message: "failed to load video: $e" }
+                    }
+                    state.slots[i].video_path = video_path.clone()
+                    state.slots[i].base_fps = safe_fps
+                    state.slots[i].target_fps = safe_fps
+                    state.slots[i].base_volume = safe_vol
+                    state.slots[i].loop_video = loop_video
+                    state.slots[i].effective_paused = false
+                    state.slots[i].effective_muted = safe_vol == 0
+                    state.all_paused_trimmed = false
+                }
+            }
+            if !found {
+                return IpcResponse.Err { message: "monitor $monitor not found" }
+            }
+            IpcResponse.Ok { message: "updated monitor $monitor" }
+        },
+        .Pause => {
+            state.manual_paused = true
+            poll_policies(mut state)
+            IpcResponse.Ok { message: "paused all monitors" }
+        },
+        .Resume => {
+            state.manual_paused = false
+            poll_policies(mut state)
+            IpcResponse.Ok { message: "resumed playback" }
+        },
+        .Reload => {
+            let loaded = try { load_config(state.config_path)? } catch {
+                std.sys.IoError { .. } => return IpcResponse.Err { message: "failed to read config" },
+                std.Malformed { .. } => return IpcResponse.Err { message: "invalid UTF-8 in config" },
+                std.json.Bad { .. } => return IpcResponse.Err { message: "invalid JSON in config" },
+            }
+            state.config = move loaded
+            poll_policies(mut state)
+            IpcResponse.Ok { message: "reloaded config" }
+        },
+        .Status => {
+            let mem = WallpaperBackend.query_memory()
+            let mons = Vec.with_capacity<MonitorStatus>(state.slots.len())
+            for i in 0..state.slots.len() {
+                mons.push(MonitorStatus {
+                    monitor: state.slots[i].info.index,
+                    width: state.slots[i].info.width,
+                    height: state.slots[i].info.height,
+                    video_path: state.slots[i].video_path.clone(),
+                    paused: state.slots[i].effective_paused,
+                    target_fps: state.slots[i].target_fps,
+                })
+            }
+            IpcResponse.Status {
+                working_set_kb: mem.working_set_kb,
+                private_kb: mem.private_kb,
+                on_battery: state.last_power.on_battery,
+                battery_pct: state.last_power.battery_pct,
+                manual_paused: state.manual_paused,
+                monitors: move mons,
+            }
+        },
+        .Stop => {
+            state.should_stop = true
+            IpcResponse.Ok { message: "stopping bloodpaper daemon" }
+        },
+    }
+}
+
+priv fn drain_ipc(listener: std.os.Fd, mut state: DaemonState, mut rx_buf: std.bytes.Bytes) needs { std.sys.Net, WallpaperBackend, std.sys.Fs } {
+    loop {
+        let client_res = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(client) = client_res else { break }
+        defer std.sys.Net.close_quiet(move client)
+
+        rx_buf.clear()
+        let _ = try std.sys.Net.recv_upto(client, mut rx_buf, 8192)
+        let text_res = try rx_buf.to_str()
+        let resp = match text_res {
+            .Ok(line) => {
+                let cmd_res = try decode_command(line)
+                match cmd_res {
+                    .Ok(cmd) => handle_command(mut state, cmd),
+                    .Err(_) => IpcResponse.Err { message: "malformed IPC command" },
+                }
+            },
+            .Err(_) => IpcResponse.Err { message: "invalid UTF-8 IPC payload" },
+        }
+        let wire = encode_response(resp)
+        let _ = try std.sys.Net.send(client, wire)
+    }
+}
+
+pub fn run_daemon(config_path: str) needs { WallpaperBackend, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { BackendError, std.sys.IoError } {
+    WallpaperBackend.init()?
+    defer WallpaperBackend.shutdown()
+
+    let cfg = try { load_config(config_path)? } catch {
+        std.sys.IoError { .. } => default_config(),
+        std.Malformed { .. } => default_config(),
+        std.json.Bad { .. } => default_config(),
+    }
+
+    let port = cfg.ipc_port
+    let listener = start_ipc_listener(port)?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let state = init_daemon_state(config_path, move cfg)?
+    defer shutdown_daemon_state(mut state)
+
+    std.sys.Stdio.write_out("bloodpaper daemon listening on 127.0.0.1:$port (${state.slots.len()} monitors)\n")?
+
+    let rx_buf = std.bytes.Bytes.with_capacity(512)
+    let elapsed_since_poll_ms: u32 = state.config.poll_interval_ms
+
+    loop {
+        if state.should_stop {
+            break
+        }
+
+        drain_ipc(listener, mut state, mut rx_buf)
+
+        if elapsed_since_poll_ms >= state.config.poll_interval_ms {
+            poll_policies(mut state)
+            elapsed_since_poll_ms = 0
+        }
+
+        let min_sleep_ms: u32 = 250
+        for i in 0..state.slots.len() {
+            let _ = WallpaperBackend.tick_surface(state.slots[i].handle)
+            if !state.slots[i].effective_paused && !state.slots[i].video_path.is_empty() {
+                let interval = frame_interval_ms(state.slots[i].target_fps)
+                if interval < min_sleep_ms {
+                    min_sleep_ms = interval
+                }
+            }
+        }
+
+        WallpaperBackend.sleep_ms(min_sleep_ms)
+        elapsed_since_poll_ms += min_sleep_ms
+    }
+}

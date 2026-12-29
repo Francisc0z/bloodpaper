@@ -1,0 +1,109 @@
+namespace bloodpaper
+
+/// Valid FPS cap between 1 and 240 FPS.
+pub type FpsCap = u16 where self >= 1 && self <= 240
+
+/// Valid audio volume percentage between 0 (muted) and 100.
+pub type VolumePct = u8 where self <= 100
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleAction {
+    Pause,
+    Mute,
+    KeepRunning,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppRule {
+    pub process: str,
+    pub action: RuleAction,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PausePolicy {
+    pub pause_on_fullscreen: bool = true,
+    pub pause_on_maximized: bool = true,
+    pub pause_on_battery: bool = false,
+    pub pause_on_battery_saver: bool = true,
+    pub battery_fps_cap: u16 = 24,
+    pub per_monitor_pause: bool = true,
+    pub debounce_ticks: u8 = 2,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorConfig {
+    pub monitor: u32 = 0,
+    pub video_path: str,
+    pub loop_video: bool = true,
+    pub volume: u8 = 0,
+    pub fps_cap: u16 = 30,
+    pub playback_rate: f64 = 1.0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppConfig {
+    pub ipc_port: u16 = 47821,
+    pub poll_interval_ms: u32 = 250,
+    pub trim_ram_on_pause: bool = true,
+    pub policy: PausePolicy,
+    pub monitors: Vec<MonitorConfig>,
+    pub app_rules: Vec<AppRule>,
+}
+
+pub fn default_policy() -> PausePolicy {
+    PausePolicy {
+        pause_on_fullscreen: true,
+        pause_on_maximized: true,
+        pause_on_battery: false,
+        pause_on_battery_saver: true,
+        battery_fps_cap: 24,
+        per_monitor_pause: true,
+        debounce_ticks: 2,
+    }
+}
+
+pub fn default_config() -> AppConfig {
+    let rules: Vec<AppRule> = [
+        AppRule { process: "obs64.exe", action: .Pause },
+        AppRule { process: "blender.exe", action: .Pause },
+        AppRule { process: "cs2.exe", action: .Pause },
+    ]
+    AppConfig {
+        ipc_port: 47821,
+        poll_interval_ms: 250,
+        trim_ram_on_pause: true,
+        policy: default_policy(),
+        monitors: [],
+        app_rules: move rules,
+    }
+}
+
+pub fn clamp_fps(fps: u16) -> u16 {
+    if fps < 1 {
+        1
+    } else if fps > 240 {
+        240
+    } else {
+        fps
+    }
+}
+
+pub fn clamp_volume(vol: u8) -> u8 {
+    if vol > 100 { 100 } else { vol }
+}
+
+pub fn volume_to_f32(vol: u8) -> f32 {
+    let clamped = clamp_volume(vol)
+    (clamped.to_f64() / 100.0).to_f32()
+}
+
+pub fn load_config(path: str) -> AppConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<AppConfig>(text)?
+}
+
+pub fn save_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let raw = std.json.encode<AppConfig>(cfg)
+    let pretty = std.json.format_pretty(raw)?
+    std.sys.write_text(path, pretty)?
+}

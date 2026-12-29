@@ -1,0 +1,95 @@
+namespace bloodpaper
+
+@derive(Eq, Show, std.Json)
+pub enum IpcCommand {
+    Set {
+        monitor: u32,
+        video_path: str,
+        fps_cap: u16,
+        volume: u8,
+        loop_video: bool,
+    },
+    Pause,
+    Resume,
+    Reload,
+    Status,
+    Stop,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorStatus {
+    pub monitor: u32,
+    pub width: i32,
+    pub height: i32,
+    pub video_path: str,
+    pub paused: bool,
+    pub target_fps: u16,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IpcResponse {
+    Ok { message: str },
+    Status {
+        working_set_kb: u64,
+        private_kb: u64,
+        on_battery: bool,
+        battery_pct: u8,
+        manual_paused: bool,
+        monitors: Vec<MonitorStatus>,
+    },
+    Err { message: str },
+}
+
+pub fn encode_command(cmd: IpcCommand) -> str {
+    let s = std.json.encode<IpcCommand>(cmd)
+    "$s\n"
+}
+
+pub fn decode_command(line: str) -> IpcCommand fails { std.json.Bad } {
+    std.json.decode<IpcCommand>(line.trim())?
+}
+
+pub fn encode_response(resp: IpcResponse) -> str {
+    let s = std.json.encode<IpcResponse>(resp)
+    "$s\n"
+}
+
+pub fn decode_response(line: str) -> IpcResponse fails { std.json.Bad } {
+    std.json.decode<IpcResponse>(line.trim())?
+}
+
+pub fn loopback_addr(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port,
+    }
+}
+
+pub fn start_ipc_listener(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(loopback_addr(port), std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+pub fn send_ipc_command(port: u16, cmd: IpcCommand) -> IpcResponse needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fd = std.sys.Net.connect(loopback_addr(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let wire = encode_command(cmd)
+    std.sys.Net.send(fd, wire)?
+    std.sys.Net.shutdown_write(fd)?
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 {
+            break
+        }
+        if buf.len() >= 65536 {
+            break
+        }
+    }
+    let text = buf.to_str()?
+    decode_response(text)?
+}

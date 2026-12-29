@@ -1,0 +1,208 @@
+namespace bloodpaper
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "BloodPaper v0.1.0 - Ultra-low-RAM animated video wallpaper engine (Windows 10/11)\n\n"
+    )?
+    std.sys.Stdio.write_out("Usage:\n")?
+    std.sys.Stdio.write_out("  bloodpaper daemon [--config PATH]\n")?
+    std.sys.Stdio.write_out("  bloodpaper set <VIDEO_PATH> [--monitor N] [--fps N] [--volume 0..100] [--port PORT]\n")?
+    std.sys.Stdio.write_out("  bloodpaper pause [--port PORT]\n")?
+    std.sys.Stdio.write_out("  bloodpaper resume [--port PORT]\n")?
+    std.sys.Stdio.write_out("  bloodpaper status [--port PORT]\n")?
+    std.sys.Stdio.write_out("  bloodpaper reload [--port PORT]\n")?
+    std.sys.Stdio.write_out("  bloodpaper stop [--port PORT]\n")?
+    std.sys.Stdio.write_out("  bloodpaper init-config [--out PATH]\n")?
+}
+
+priv fn parse_u16_arg(s: str, fallback: u16) -> u16 {
+    let n = std.num.parse_u64(s) ?? fallback.to_u64()
+    if n > 65535 { fallback } else { n.to_u16() }
+}
+
+priv fn parse_u32_arg(s: str, fallback: u32) -> u32 {
+    let n = std.num.parse_u64(s) ?? fallback.to_u64()
+    if n > 4294967295 { fallback } else { n.to_u32() }
+}
+
+priv fn parse_u8_arg(s: str, fallback: u8) -> u8 {
+    let n = std.num.parse_u64(s) ?? fallback.to_u64()
+    if n > 255 { fallback } else { n.to_u8() }
+}
+
+priv fn find_flag(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn format_status(resp: IpcResponse) -> str {
+    match resp {
+        .Ok { message } => "ok: $message\n",
+        .Err { message } => "error: $message\n",
+        .Status { working_set_kb, private_kb, on_battery, battery_pct, manual_paused, monitors } => {
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("BloodPaper Status\n")
+            out.push_str("  RAM (Working Set): ")
+            out.push_u64(working_set_kb)
+            out.push_str(" KB | Private: ")
+            out.push_u64(private_kb)
+            out.push_str(" KB\n")
+            let pwr = if on_battery { "Battery" } else { "AC" }
+            out.push_str("  Power: $pwr (")
+            out.push_u64(battery_pct.to_u64())
+            out.push_str("%) | Manual Pause: ")
+            out.push_str(if manual_paused { "yes" } else { "no" })
+            out.push_str("\n")
+            for i in 0..monitors.len() {
+                let m = monitors[i]
+                let st = if m.paused { "PAUSED" } else { "PLAYING" }
+                out.push_str("  Monitor ")
+                out.push_u64(m.monitor.to_u64())
+                out.push_str(": ")
+                out.push_i64(m.width.to_i64())
+                out.push_str("x")
+                out.push_i64(m.height.to_i64())
+                out.push_str(" [")
+                out.push_str(st)
+                out.push_str(" @ ")
+                out.push_u64(m.target_fps.to_u64())
+                out.push_str(" FPS] ")
+                if m.video_path.is_empty() {
+                    out.push_str("(no video)\n")
+                } else {
+                    out.push_str(m.video_path)
+                    out.push_str("\n")
+                }
+            }
+            out.to_str() ?? "status formatting error\n"
+        },
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { WallpaperBackend, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" {
+        let _ = try print_usage()
+        return 0
+    }
+
+    let sub = args[0]
+    let port = match find_flag(args, "--port") {
+        .Some(p) => parse_u16_arg(p, 47821),
+        .None => 47821u16,
+    }
+
+    if sub == "daemon" {
+        let cfg_path = find_flag(args, "--config") ?? "bloodpaper.json"
+        let res = try { run_daemon(cfg_path)?; 0u8 } catch {
+            BackendError.InitFailed { code } => {
+                std.sys.Stdio.eprintln("bloodpaper: backend init failed (code $code)")
+                1u8
+            },
+            BackendError.SurfaceCreateFailed { monitor } => {
+                std.sys.Stdio.eprintln("bloodpaper: failed to create surface for monitor $monitor")
+                1u8
+            },
+            BackendError.VideoLoadFailed { code } => {
+                std.sys.Stdio.eprintln("bloodpaper: failed to load video (code $code)")
+                1u8
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodpaper: I/O or IPC bind error")
+                1u8
+            },
+        }
+        return res
+    }
+
+    if sub == "init-config" {
+        let out_path = find_flag(args, "--out") ?? "bloodpaper.json"
+        let cfg = default_config()
+        let res = try {
+            save_config(out_path, cfg)?
+            std.sys.Stdio.write_out("wrote default config to $out_path\n")?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodpaper: failed to write $out_path")
+                1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bloodpaper: failed to encode default config")
+                1u8
+            },
+        }
+        return res
+    }
+
+    let cmd_opt: Option<IpcCommand> = if sub == "set" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("bloodpaper: 'set' requires <VIDEO_PATH>")
+            return 2
+        }
+        let video_path = args[1].clone()
+        let monitor = match find_flag(args, "--monitor") {
+            .Some(v) => parse_u32_arg(v, 0),
+            .None => 0u32,
+        }
+        let fps_cap = match find_flag(args, "--fps") {
+            .Some(v) => clamp_fps(parse_u16_arg(v, 30)),
+            .None => 30u16,
+        }
+        let volume = match find_flag(args, "--volume") {
+            .Some(v) => clamp_volume(parse_u8_arg(v, 0)),
+            .None => 0u8,
+        }
+        .Some(IpcCommand.Set { monitor, video_path, fps_cap, volume, loop_video: true })
+    } else if sub == "pause" {
+        .Some(IpcCommand.Pause)
+    } else if sub == "resume" {
+        .Some(IpcCommand.Resume)
+    } else if sub == "reload" {
+        .Some(IpcCommand.Reload)
+    } else if sub == "status" {
+        .Some(IpcCommand.Status)
+    } else if sub == "stop" {
+        .Some(IpcCommand.Stop)
+    } else {
+        .None
+    }
+
+    let .Some(cmd) = cmd_opt else {
+        std.sys.Stdio.eprintln("bloodpaper: unknown command '$sub'")
+        let _ = try print_usage()
+        return 2
+    }
+
+    try {
+        let resp = send_ipc_command(port, cmd)?
+        let text = format_status(resp)
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodpaper: could not reach daemon on 127.0.0.1:$port")
+            1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloodpaper: invalid UTF-8 response from daemon")
+            1u8
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("bloodpaper: invalid JSON response from daemon")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win32Bridge, WallpaperBackend.Native } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

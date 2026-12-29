@@ -1,0 +1,140 @@
+namespace bloodpaper
+
+@derive(Copy, Eq, Show)
+pub struct PowerState {
+    pub on_battery: bool = false,
+    pub battery_pct: u8 = 100,
+    pub battery_saver: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ForegroundSummary {
+    pub monitor_index: i32 = -1,
+    pub is_fullscreen: bool = false,
+    pub is_maximized: bool = false,
+    pub is_desktop: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlaybackDecision {
+    pub paused: bool,
+    pub muted: bool,
+    pub target_fps: u16,
+}
+
+/// Pure, zero-allocation playback governor for a single monitor.
+/// Evaluates global manual pause, battery/power saver, per-app rules,
+/// and fullscreen/maximized foreground windows.
+pub fn evaluate_monitor(
+    monitor_index: u32,
+    base_fps: u16,
+    base_muted: bool,
+    manual_paused: bool,
+    fg: ForegroundSummary,
+    matched_rule: Option<RuleAction>,
+    power: PowerState,
+    policy: PausePolicy,
+) -> PlaybackDecision {
+    let safe_fps = clamp_fps(base_fps)
+
+    if manual_paused {
+        return PlaybackDecision { paused: true, muted: true, target_fps: safe_fps }
+    }
+
+    // Power / battery rules (laptop optimization)
+    if power.on_battery {
+        if policy.pause_on_battery {
+            return PlaybackDecision { paused: true, muted: true, target_fps: safe_fps }
+        }
+        if policy.pause_on_battery_saver && power.battery_saver {
+            return PlaybackDecision { paused: true, muted: true, target_fps: safe_fps }
+        }
+    }
+
+    let eff_fps = if power.on_battery && policy.battery_fps_cap > 0 && policy.battery_fps_cap < safe_fps {
+        clamp_fps(policy.battery_fps_cap)
+    } else {
+        safe_fps
+    }
+
+    // Explicit per-app rule overrides generic window heuristics
+    if matched_rule is .Some(action) {
+        match action {
+            .Pause => return PlaybackDecision { paused: true, muted: true, target_fps: eff_fps },
+            .Mute => return PlaybackDecision { paused: false, muted: true, target_fps: eff_fps },
+            .KeepRunning => return PlaybackDecision { paused: false, muted: base_muted, target_fps: eff_fps },
+        }
+    }
+
+    if fg.is_desktop {
+        return PlaybackDecision { paused: false, muted: base_muted, target_fps: eff_fps }
+    }
+
+    let covers_this_monitor = if policy.per_monitor_pause {
+        fg.monitor_index >= 0 && fg.monitor_index.to_u64() == monitor_index.to_u64()
+    } else {
+        true
+    }
+
+    if covers_this_monitor {
+        if policy.pause_on_fullscreen && fg.is_fullscreen {
+            return PlaybackDecision { paused: true, muted: true, target_fps: eff_fps }
+        }
+        if policy.pause_on_maximized && fg.is_maximized {
+            return PlaybackDecision { paused: true, muted: true, target_fps: eff_fps }
+        }
+    }
+
+    PlaybackDecision { paused: false, muted: base_muted, target_fps: eff_fps }
+}
+
+/// Zero-allocation lookup of a foreground executable name against configured rules.
+pub fn match_app_rule(exe_name: str, rules: [AppRule]) -> Option<RuleAction> {
+    if exe_name.is_empty() {
+        return .None
+    }
+    for i in 0..rules.len() {
+        if rules[i].process == exe_name {
+            return .Some(rules[i].action)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct PauseDebouncer {
+    pub active_paused: bool = false,
+    pub pending_paused: bool = false,
+    pub streak: u8 = 0,
+}
+
+/// Hysteresis filter so rapid Alt-Tabbing doesn't thrash the Media Foundation decoder.
+/// Transitions to paused immediately on fullscreen or after `threshold` consecutive ticks.
+pub fn debounce_step(mut d: PauseDebouncer, desired_paused: bool, threshold: u8) -> bool {
+    let min_ticks: u8 = if threshold == 0 { 1 } else { threshold }
+    if desired_paused == d.active_paused {
+        d.pending_paused = desired_paused
+        d.streak = 0
+        return d.active_paused
+    }
+    if desired_paused == d.pending_paused {
+        if d.streak < 255 {
+            d.streak += 1
+        }
+    } else {
+        d.pending_paused = desired_paused
+        d.streak = 1
+    }
+    if d.streak >= min_ticks {
+        d.active_paused = desired_paused
+        d.streak = 0
+    }
+    d.active_paused
+}
+
+/// Frame interval in milliseconds for a given FPS cap.
+pub fn frame_interval_ms(fps: u16) -> u32 {
+    let safe = clamp_fps(fps)
+    let ms = 1000u32 / safe.to_u32()
+    if ms == 0 { 1 } else { ms }
+}

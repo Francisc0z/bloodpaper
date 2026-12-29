@@ -1,0 +1,25 @@
+Package {
+    name: "bloodpaper"
+    version: "0.1.0"
+    entry: "bloodpaper.main"
+    windows: Windows {
+        product: "BloodPaper"
+        description: "Ultra-low-RAM animated video wallpaper engine for Windows 10/11"
+        company: "BloodPaper"
+        copyright: "MIT License"
+    }
+    ffi: Ffi {
+        symbols: ["bp_*"]
+        windows: Link {
+            c_sources: ["csrc/win32_wallpaper.c"]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c11", "-O2", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN", "-DCOBJMACROS"]
+            libs: ["user32", "kernel32", "ole32", "d3d11", "dxgi", "mfplat", "mfuuid", "dwmapi", "psapi"]
+        }
+        linux: Link {
+            c_sources: ["csrc/stub_linux.c"]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c11", "-O2"]
+        }
+    }
+}

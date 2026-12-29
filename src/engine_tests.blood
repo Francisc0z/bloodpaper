@@ -1,0 +1,266 @@
+namespace bloodpaper
+
+test "config json roundtrip in memory fs" {
+    provide { std.sys.MemFs } {
+        let cfg = default_config()
+        cfg.monitors.push(MonitorConfig {
+            monitor: 0,
+            video_path: "C:\\Wallpapers\\cyberpunk.mp4",
+            loop_video: true,
+            volume: 0,
+            fps_cap: 30,
+            playback_rate: 1.0,
+        })
+        save_config("/bloodpaper.json", cfg)?
+        let loaded = load_config("/bloodpaper.json")?
+        assert loaded.ipc_port == 47821
+        assert loaded.trim_ram_on_pause
+        assert loaded.monitors.len() == 1
+        assert loaded.monitors[0].video_path == "C:\\Wallpapers\\cyberpunk.mp4"
+        assert loaded.monitors[0].fps_cap == 30
+    }
+}
+
+test "ipc command and response roundtrip" {
+    let cmd = IpcCommand.Set {
+        monitor: 1,
+        video_path: "D:\\Loops\\ocean.mp4",
+        fps_cap: 60,
+        volume: 15,
+        loop_video: true,
+    }
+    let wire = encode_command(cmd)
+    let decoded = decode_command(wire)?
+    assert decoded == cmd
+
+    let resp = IpcResponse.Status {
+        working_set_kb: 11200,
+        private_kb: 6400,
+        on_battery: true,
+        battery_pct: 78,
+        manual_paused: false,
+        monitors: [
+            MonitorStatus {
+                monitor: 0,
+                width: 2560,
+                height: 1440,
+                video_path: "D:\\Loops\\ocean.mp4",
+                paused: false,
+                target_fps: 24,
+            },
+        ],
+    }
+    let rwire = encode_response(resp)
+    let rdec = decode_response(rwire)?
+    assert rdec == resp
+}
+
+test "per-monitor fullscreen pause isolates covered monitor" {
+    let policy = default_policy()
+    let power = PowerState { on_battery: false, battery_pct: 100, battery_saver: false }
+    let fg = ForegroundSummary {
+        monitor_index: 0,
+        is_fullscreen: true,
+        is_maximized: false,
+        is_desktop: false,
+    }
+
+    let d0 = evaluate_monitor(0, 60, true, false, fg, .None, power, policy)
+    let d1 = evaluate_monitor(1, 60, true, false, fg, .None, power, policy)
+    assert d0.paused
+    assert !d1.paused
+    assert d1.target_fps == 60
+}
+
+test "battery saver pauses and normal battery throttles fps" {
+    let policy = default_policy()
+    let fg = ForegroundSummary { is_desktop: true }
+
+    let on_batt = PowerState { on_battery: true, battery_pct: 65, battery_saver: false }
+    let d_batt = evaluate_monitor(0, 60, true, false, fg, .None, on_batt, policy)
+    assert !d_batt.paused
+    assert d_batt.target_fps == 24
+
+    let saver = PowerState { on_battery: true, battery_pct: 18, battery_saver: true }
+    let d_saver = evaluate_monitor(0, 60, true, false, fg, .None, saver, policy)
+    assert d_saver.paused
+}
+
+test "app rules override generic heuristics" {
+    let policy = default_policy()
+    let power = PowerState {}
+    let fg = ForegroundSummary {
+        monitor_index: 0,
+        is_fullscreen: false,
+        is_maximized: true,
+        is_desktop: false,
+    }
+    let rules: Vec<AppRule> = [
+        AppRule { process: "obs64.exe", action: .Pause },
+        AppRule { process: "spotify.exe", action: .Mute },
+        AppRule { process: "notepad.exe", action: .KeepRunning },
+    ]
+
+    let r_obs = match_app_rule("obs64.exe", rules)
+    let d_obs = evaluate_monitor(0, 30, false, false, fg, r_obs, power, policy)
+    assert d_obs.paused
+
+    let r_spot = match_app_rule("spotify.exe", rules)
+    let d_spot = evaluate_monitor(0, 30, false, false, fg, r_spot, power, policy)
+    assert !d_spot.paused
+    assert d_spot.muted
+
+    let r_note = match_app_rule("notepad.exe", rules)
+    let d_note = evaluate_monitor(0, 30, false, false, fg, r_note, power, policy)
+    assert !d_note.paused
+    assert !d_note.muted
+}
+
+test "pause debouncer filters single-tick alt-tab flicker" {
+    let d = PauseDebouncer {}
+    assert !debounce_step(mut d, true, 2)
+    assert !debounce_step(mut d, false, 2)
+    assert !debounce_step(mut d, true, 2)
+    assert debounce_step(mut d, true, 2)
+    assert debounce_step(mut d, false, 2)
+    assert !debounce_step(mut d, false, 2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_eval(
+    monitor_idx: u32,
+    fps: u16,
+    fg: ForegroundSummary,
+    power: PowerState,
+    policy: PausePolicy,
+) -> PlaybackDecision {
+    evaluate_monitor(monitor_idx, fps, true, false, fg, .None, power, policy)
+}
+
+test "hot-path policy evaluation performs zero heap allocations" {
+    let policy = default_policy()
+    let fg = ForegroundSummary {
+        monitor_index: 0,
+        is_fullscreen: false,
+        is_maximized: true,
+        is_desktop: false,
+    }
+    let power = PowerState { on_battery: true, battery_pct: 50, battery_saver: false }
+    let d = zero_alloc_hot_eval(0, 60, fg, power, policy)
+    assert d.paused
+    assert d.target_fps == 24
+}
+
+test "property: manual pause always pauses and clamps fps" (seed: u64, mut random: std.Tape) {
+    let policy = default_policy()
+    let fps = random.pick(300).to_u16()
+    let mon = random.pick(4).to_u32()
+    let on_batt = random.pick(2) == 1
+    let fg = ForegroundSummary {
+        monitor_index: random.pick(4).to_i32(),
+        is_fullscreen: random.pick(2) == 1,
+        is_maximized: random.pick(2) == 1,
+        is_desktop: random.pick(2) == 1,
+    }
+    let power = PowerState {
+        on_battery: on_batt,
+        battery_pct: random.pick(101).to_u8(),
+        battery_saver: random.pick(2) == 1,
+    }
+    let d = evaluate_monitor(mon, fps, false, true, fg, .None, power, policy)
+    assert d.paused
+    assert d.muted
+    assert d.target_fps >= 1 && d.target_fps <= 240
+}
+
+layer WallpaperBackend.Sim: WallpaperBackend {
+    fn init() fails { BackendError } {}
+    fn shutdown() {}
+    fn list_monitors() -> Vec<MonitorInfo> {
+        [
+            MonitorInfo {
+                index: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                is_primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 144,
+                is_primary: false,
+            },
+        ]
+    }
+    fn create_surface(m: MonitorInfo) -> u64 fails { BackendError } {
+        100u64 + m.index.to_u64()
+    }
+    fn destroy_surface(_handle: u64) {}
+    fn load_video(_handle: u64, _path: str, _loop_video: bool, _volume: u8) fails { BackendError } {}
+    fn set_paused(_handle: u64, _paused: bool) {}
+    fn set_volume(_handle: u64, _volume: u8) {}
+    fn set_rate(_handle: u64, _rate: f64) {}
+    fn tick_surface(_handle: u64) -> bool { true }
+    fn query_power() -> PowerState {
+        PowerState { on_battery: false, battery_pct: 100, battery_saver: false }
+    }
+    fn query_foreground() -> ForegroundReading {
+        ForegroundReading {
+            summary: ForegroundSummary { is_desktop: true },
+            exe_name: "",
+        }
+    }
+    fn trim_working_set() {}
+    fn query_memory() -> MemoryStats {
+        MemoryStats { working_set_kb: 9200, private_kb: 4800 }
+    }
+    fn sleep_ms(_ms: u32) {}
+}
+
+test "daemon handle_command updates monitors, pauses, and reports status" {
+    provide { std.sys.MemFs, WallpaperBackend.Sim } {
+        let cfg = default_config()
+        let state = init_daemon_state("/bloodpaper.json", move cfg)?
+        assert state.slots.len() == 2
+
+        let set_resp = handle_command(
+            mut state,
+            IpcCommand.Set {
+                monitor: 0,
+                video_path: "C:\\Videos\\rain.mp4",
+                fps_cap: 30,
+                volume: 0,
+                loop_video: true,
+            },
+        )
+        assert set_resp is .Ok { .. }
+        assert state.slots[0].video_path == "C:\\Videos\\rain.mp4"
+
+        let pause_resp = handle_command(mut state, IpcCommand.Pause)
+        assert pause_resp is .Ok { .. }
+        assert state.manual_paused
+        assert state.slots[0].effective_paused
+        assert state.all_paused_trimmed
+
+        let status_resp = handle_command(mut state, IpcCommand.Status)
+        let .Status { working_set_kb, monitors, .. } = status_resp else {
+            assert false
+            return
+        }
+        assert working_set_kb == 9200
+        assert monitors.len() == 2
+        assert monitors[0].paused
+
+        let stop_resp = handle_command(mut state, IpcCommand.Stop)
+        assert stop_resp is .Ok { .. }
+        assert state.should_stop
+
+        shutdown_daemon_state(mut state)
+    }
+}
